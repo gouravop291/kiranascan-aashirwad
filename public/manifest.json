@@ -1,0 +1,18 @@
+{
+  "name": "KiranaScan — Aashirwad Kirana",
+  "short_name": "KiranaScan",
+  "description": "Offline-first Barcode Scanner, Billing, Stock & Udhaar PWA for Aashirwad Kirana",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0F172A",
+  "theme_color": "#0F172A",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
