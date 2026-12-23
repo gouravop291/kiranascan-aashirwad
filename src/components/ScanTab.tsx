@@ -13,6 +13,8 @@ import {
   RefreshCw,
   ScanBarcode,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { Product } from '../types';
@@ -25,6 +27,11 @@ type ScanMode = 'billing' | 'restock';
 interface TorchControl {
   isSupported: () => boolean;
   apply: (value: boolean) => Promise<void>;
+}
+
+interface ExtendedCapabilities {
+  focusMode?: string[];
+  zoom?: { min: number; max: number; step?: number };
 }
 
 function getTorchControl(scanner: Html5Qrcode | null): TorchControl | null {
@@ -40,6 +47,12 @@ function getTorchControl(scanner: Html5Qrcode | null): TorchControl | null {
   } catch {
     return null;
   }
+}
+
+function getActiveVideoTrack(): MediaStreamTrack | null {
+  const video = document.querySelector('#kirana-qr-reader video') as HTMLVideoElement | null;
+  const stream = video?.srcObject as MediaStream | null;
+  return stream?.getVideoTracks()?.[0] ?? null;
 }
 
 export const ScanTab: React.FC = () => {
@@ -59,6 +72,9 @@ export const ScanTab: React.FC = () => {
   const [cameraActive, setCameraActive] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [zoomSupported, setZoomSupported] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
+  const [zoomMax, setZoomMax] = useState(2);
   const [manualBarcode, setManualBarcode] = useState('');
   const [cameraRetryNonce, setCameraRetryNonce] = useState(0);
 
@@ -136,6 +152,27 @@ export const ScanTab: React.FC = () => {
     [addToast, addToCart, settings.defaultLowStockAlert]
   );
 
+  const applyCameraFocusAndZoom = useCallback(async (targetZoom?: number) => {
+    const track = getActiveVideoTrack();
+    if (!track || typeof track.getCapabilities !== 'function') return;
+    try {
+      const caps = track.getCapabilities() as unknown as ExtendedCapabilities;
+      const advanced: Record<string, unknown> = {};
+      if (caps.focusMode?.includes('continuous')) {
+        advanced.focusMode = 'continuous';
+      }
+      if (caps.zoom && targetZoom !== undefined) {
+        const clamped = Math.min(caps.zoom.max, Math.max(caps.zoom.min, targetZoom));
+        advanced.zoom = clamped;
+      }
+      if (Object.keys(advanced).length > 0) {
+        await track.applyConstraints({ advanced: [advanced as MediaTrackConstraintSet] });
+      }
+    } catch {
+      // Ignore unsupported track constraints
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     const readerId = 'kirana-qr-reader';
@@ -144,6 +181,8 @@ export const ScanTab: React.FC = () => {
       setCameraError(null);
       setTorchSupported(false);
       setTorchOn(false);
+      setZoomSupported(false);
+      setZoomed(false);
 
       if (
         typeof navigator === 'undefined' ||
@@ -163,8 +202,14 @@ export const ScanTab: React.FC = () => {
             Html5QrcodeSupportedFormats.EAN_13,
             Html5QrcodeSupportedFormats.EAN_8,
             Html5QrcodeSupportedFormats.UPC_A,
+            Html5QrcodeSupportedFormats.UPC_E,
             Html5QrcodeSupportedFormats.CODE_128,
+            Html5QrcodeSupportedFormats.CODE_39,
+            Html5QrcodeSupportedFormats.CODE_93,
+            Html5QrcodeSupportedFormats.ITF,
+            Html5QrcodeSupportedFormats.QR_CODE,
           ],
+          useBarCodeDetectorIfSupported: true,
           verbose: false,
         });
 
@@ -173,9 +218,17 @@ export const ScanTab: React.FC = () => {
         await scanner.start(
           { facingMode: 'environment' },
           {
-            fps: 10,
-            qrbox: { width: 250, height: 140 },
-            aspectRatio: 1.333,
+            fps: 15,
+            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
+              width: Math.max(220, Math.floor(viewfinderWidth * 0.88)),
+              height: Math.max(120, Math.floor(viewfinderHeight * 0.48)),
+            }),
+            disableFlip: false,
+            videoConstraints: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+            },
           },
           (decodedText) => {
             handleDetectedBarcode(decodedText, false);
@@ -199,6 +252,20 @@ export const ScanTab: React.FC = () => {
         if (torch && torch.isSupported()) {
           setTorchSupported(true);
         }
+
+        // Enable continuous autofocus and detect zoom support
+        window.setTimeout(() => {
+          if (!mounted) return;
+          const track = getActiveVideoTrack();
+          if (track && typeof track.getCapabilities === 'function') {
+            const caps = track.getCapabilities() as unknown as ExtendedCapabilities;
+            if (caps.zoom && caps.zoom.max >= 1.5) {
+              setZoomSupported(true);
+              setZoomMax(Math.min(2.5, caps.zoom.max));
+            }
+          }
+          void applyCameraFocusAndZoom();
+        }, 350);
       } catch (err) {
         if (mounted) {
           const msg = err instanceof Error ? err.message : t.scan.cameraUnavailable;
@@ -232,7 +299,7 @@ export const ScanTab: React.FC = () => {
         void stopAndClear();
       }
     };
-  }, [cameraRetryNonce, handleDetectedBarcode, t.scan.cameraUnavailable]);
+  }, [applyCameraFocusAndZoom, cameraRetryNonce, handleDetectedBarcode, t.scan.cameraUnavailable]);
 
   const handleToggleTorch = async () => {
     const torch = getTorchControl(scannerRef.current);
@@ -243,6 +310,35 @@ export const ScanTab: React.FC = () => {
       setTorchOn(next);
     } catch {
       addToast('Flashlight unavailable on this camera', 'warning');
+    }
+  };
+
+  const handleToggleZoom = async () => {
+    const next = !zoomed;
+    await applyCameraFocusAndZoom(next ? zoomMax : 1);
+    setZoomed(next);
+  };
+
+  const handleTapRefocus = async () => {
+    const track = getActiveVideoTrack();
+    if (!track || typeof track.getCapabilities !== 'function') return;
+    try {
+      const caps = track.getCapabilities() as unknown as ExtendedCapabilities;
+      if (caps.focusMode?.includes('single-shot')) {
+        await track.applyConstraints({
+          advanced: [{ focusMode: 'single-shot' } as unknown as MediaTrackConstraintSet],
+        });
+      }
+      if (caps.focusMode?.includes('continuous')) {
+        window.setTimeout(() => {
+          void track.applyConstraints({
+            advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+          });
+        }, 250);
+      }
+      addToast('Refocusing camera...', 'info');
+    } catch {
+      // Ignore if device handles autofocus automatically
     }
   };
 
@@ -357,46 +453,80 @@ export const ScanTab: React.FC = () => {
       )}
 
       {/* Camera Preview Container */}
-      <div className="relative bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 shadow-md min-h-[250px] flex items-center justify-center">
-        <div id="kirana-qr-reader" className="w-full min-h-[250px]" />
+      <div
+        onClick={() => {
+          if (cameraActive && !cameraError) void handleTapRefocus();
+        }}
+        className="relative bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 shadow-md min-h-[270px] flex items-center justify-center"
+      >
+        <div id="kirana-qr-reader" className="w-full min-h-[270px]" />
 
         {cameraActive && !cameraError && (
           <>
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="w-64 h-36 rounded-2xl border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(15,23,42,0.42)] relative">
+              <div className="w-[84%] h-36 rounded-2xl border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)] relative">
                 <span className="absolute left-3 right-3 top-1/2 h-0.5 bg-emerald-400/80 animate-pulse" />
               </div>
             </div>
 
-            <div className="absolute top-3 left-3 right-3 flex items-center justify-between">
+            <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-1.5">
               <span className="px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[11px] font-semibold flex items-center gap-1.5 border border-white/15">
                 <Camera className="w-3.5 h-3.5 text-emerald-400" />
-                {mode === 'billing' ? 'Scanning for Bill' : 'Scanning for Stock'}
+                {mode === 'billing' ? 'HD Scan • Tap to Focus' : 'Stock Scan'}
               </span>
 
-              {torchSupported && (
-                <button
-                  type="button"
-                  onClick={() => void handleToggleTorch()}
-                  className={`min-h-[38px] px-3 rounded-full text-xs font-bold flex items-center gap-1.5 border transition ${
-                    torchOn
-                      ? 'bg-amber-400 text-slate-950 border-amber-300'
-                      : 'bg-slate-900/80 text-white border-white/20'
-                  }`}
-                >
-                  {torchOn ? (
-                    <>
-                      <FlashlightOff className="w-3.5 h-3.5" />
-                      <span>{t.scan.torchOff}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Flashlight className="w-3.5 h-3.5" />
-                      <span>{t.scan.torchOn}</span>
-                    </>
-                  )}
-                </button>
-              )}
+              <div className="flex items-center gap-1.5">
+                {zoomSupported && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleToggleZoom();
+                    }}
+                    className={`min-h-[36px] px-2.5 rounded-full text-xs font-bold flex items-center gap-1 border transition ${
+                      zoomed
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                        : 'bg-slate-900/80 text-white border-white/20'
+                    }`}
+                  >
+                    {zoomed ? <ZoomOut className="w-3.5 h-3.5" /> : <ZoomIn className="w-3.5 h-3.5" />}
+                    <span>{zoomed ? '1x' : '2x'}</span>
+                  </button>
+                )}
+
+                {torchSupported && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleToggleTorch();
+                    }}
+                    className={`min-h-[36px] px-2.5 rounded-full text-xs font-bold flex items-center gap-1 border transition ${
+                      torchOn
+                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                        : 'bg-slate-900/80 text-white border-white/20'
+                    }`}
+                  >
+                    {torchOn ? (
+                      <>
+                        <FlashlightOff className="w-3.5 h-3.5" />
+                        <span>{t.scan.torchOff}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Flashlight className="w-3.5 h-3.5" />
+                        <span>{t.scan.torchOn}</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="pointer-events-none absolute bottom-2 left-0 right-0 text-center">
+              <span className="px-2.5 py-0.5 rounded-full bg-slate-900/75 text-[11px] text-slate-200">
+                Hold 15–20 cm away • Use 2x Zoom for small barcodes
+              </span>
             </div>
           </>
         )}
