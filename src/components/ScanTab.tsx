@@ -253,7 +253,6 @@ export const ScanTab: React.FC = () => {
           setTorchSupported(true);
         }
 
-        // Enable continuous autofocus and detect zoom support
         window.setTimeout(() => {
           if (!mounted) return;
           const track = getActiveVideoTrack();
