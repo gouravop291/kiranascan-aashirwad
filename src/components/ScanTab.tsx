@@ -6,12 +6,14 @@ import {
   Check,
   Flashlight,
   FlashlightOff,
+  ImagePlus,
   Info,
   Keyboard,
   PackagePlus,
   Plus,
   RefreshCw,
   ScanBarcode,
+  SwitchCamera,
   X,
   ZoomIn,
   ZoomOut,
@@ -34,6 +36,43 @@ interface ExtendedCapabilities {
   zoom?: { min: number; max: number; step?: number };
 }
 
+interface NativeBarcodeResult {
+  rawValue?: string;
+}
+
+interface NativeBarcodeDetector {
+  detect: (source: ImageBitmapSource) => Promise<NativeBarcodeResult[]>;
+}
+
+interface CameraOption {
+  id: string;
+  label: string;
+}
+
+const NATIVE_FORMATS = [
+  'ean_13',
+  'ean_8',
+  'upc_a',
+  'upc_e',
+  'code_128',
+  'code_39',
+  'code_93',
+  'itf',
+  'qr_code',
+];
+
+function createNativeBarcodeDetector(): NativeBarcodeDetector | null {
+  try {
+    const win = window as unknown as {
+      BarcodeDetector?: new (opts: { formats: string[] }) => NativeBarcodeDetector;
+    };
+    if (!win.BarcodeDetector) return null;
+    return new win.BarcodeDetector({ formats: NATIVE_FORMATS });
+  } catch {
+    return null;
+  }
+}
+
 function getTorchControl(scanner: Html5Qrcode | null): TorchControl | null {
   if (!scanner) return null;
   try {
@@ -49,8 +88,12 @@ function getTorchControl(scanner: Html5Qrcode | null): TorchControl | null {
   }
 }
 
+function getActiveVideoElement(): HTMLVideoElement | null {
+  return document.querySelector('#kirana-qr-reader video') as HTMLVideoElement | null;
+}
+
 function getActiveVideoTrack(): MediaStreamTrack | null {
-  const video = document.querySelector('#kirana-qr-reader video') as HTMLVideoElement | null;
+  const video = getActiveVideoElement();
   const stream = video?.srcObject as MediaStream | null;
   return stream?.getVideoTracks()?.[0] ?? null;
 }
@@ -75,6 +118,8 @@ export const ScanTab: React.FC = () => {
   const [zoomSupported, setZoomSupported] = useState(false);
   const [zoomed, setZoomed] = useState(false);
   const [zoomMax, setZoomMax] = useState(2);
+  const [rearCameras, setRearCameras] = useState<CameraOption[]>([]);
+  const [cameraIndex, setCameraIndex] = useState(0);
   const [manualBarcode, setManualBarcode] = useState('');
   const [cameraRetryNonce, setCameraRetryNonce] = useState(0);
 
@@ -90,6 +135,7 @@ export const ScanTab: React.FC = () => {
   const [customRestockQty, setCustomRestockQty] = useState('');
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
   const modeRef = useRef<ScanMode>(mode);
   const productsRef = useRef<Product[]>(products);
@@ -173,8 +219,25 @@ export const ScanTab: React.FC = () => {
     }
   }, []);
 
+  // Discover rear camera lenses (Samsung/Android phones often expose multiple back lenses)
+  useEffect(() => {
+    let active = true;
+    Html5Qrcode.getCameras()
+      .then((devices) => {
+        if (!active || !devices.length) return;
+        const back = devices.filter((d) => /back|rear|environment/i.test(d.label));
+        const list = back.length > 0 ? back : devices;
+        setRearCameras(list.map((d) => ({ id: d.id, label: d.label })));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     let mounted = true;
+    let nativeLoopId: number | null = null;
     const readerId = 'kirana-qr-reader';
 
     const startScanner = async () => {
@@ -215,20 +278,28 @@ export const ScanTab: React.FC = () => {
 
         scannerRef.current = scanner;
 
+        const selectedCamera = rearCameras[cameraIndex];
+        const cameraConfig: string | MediaTrackConstraints = selectedCamera
+          ? selectedCamera.id
+          : { facingMode: 'environment' };
+
+        // Full-frame HD scan (no qrbox cropping -> sharper 1D barcode decoding + no double mask)
         await scanner.start(
-          { facingMode: 'environment' },
+          cameraConfig,
           {
             fps: 15,
-            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
-              width: Math.max(220, Math.floor(viewfinderWidth * 0.88)),
-              height: Math.max(120, Math.floor(viewfinderHeight * 0.48)),
-            }),
             disableFlip: false,
-            videoConstraints: {
-              facingMode: { ideal: 'environment' },
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
-            },
+            videoConstraints: selectedCamera
+              ? {
+                  deviceId: { exact: selectedCamera.id },
+                  width: { ideal: 1920 },
+                  height: { ideal: 1080 },
+                }
+              : {
+                  facingMode: { ideal: 'environment' },
+                  width: { ideal: 1920 },
+                  height: { ideal: 1080 },
+                },
           },
           (decodedText) => {
             handleDetectedBarcode(decodedText, false);
@@ -253,6 +324,31 @@ export const ScanTab: React.FC = () => {
           setTorchSupported(true);
         }
 
+        // Direct full-res native Android BarcodeDetector loop (reads fine 1D barcodes much faster)
+        const nativeDetector = createNativeBarcodeDetector();
+        if (nativeDetector) {
+          let busy = false;
+          nativeLoopId = window.setInterval(() => {
+            if (!mounted || busy) return;
+            const video = getActiveVideoElement();
+            if (!video || video.readyState < 2) return;
+            busy = true;
+            nativeDetector
+              .detect(video)
+              .then((codes) => {
+                const first = codes.find((c) => c.rawValue && c.rawValue.trim().length > 0);
+                if (first?.rawValue && mounted) {
+                  handleDetectedBarcode(first.rawValue, false);
+                }
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                busy = false;
+              });
+          }, 140);
+        }
+
+        // Enable continuous autofocus and detect zoom support
         window.setTimeout(() => {
           if (!mounted) return;
           const track = getActiveVideoTrack();
@@ -278,6 +374,9 @@ export const ScanTab: React.FC = () => {
 
     return () => {
       mounted = false;
+      if (nativeLoopId !== null) {
+        window.clearInterval(nativeLoopId);
+      }
       const scanner = scannerRef.current;
       scannerRef.current = null;
       if (scanner) {
@@ -298,7 +397,14 @@ export const ScanTab: React.FC = () => {
         void stopAndClear();
       }
     };
-  }, [applyCameraFocusAndZoom, cameraRetryNonce, handleDetectedBarcode, t.scan.cameraUnavailable]);
+  }, [
+    applyCameraFocusAndZoom,
+    cameraIndex,
+    cameraRetryNonce,
+    handleDetectedBarcode,
+    rearCameras,
+    t.scan.cameraUnavailable,
+  ]);
 
   const handleToggleTorch = async () => {
     const torch = getTorchControl(scannerRef.current);
@@ -316,6 +422,13 @@ export const ScanTab: React.FC = () => {
     const next = !zoomed;
     await applyCameraFocusAndZoom(next ? zoomMax : 1);
     setZoomed(next);
+  };
+
+  const handleSwitchLens = () => {
+    if (rearCameras.length < 2) return;
+    const nextIdx = (cameraIndex + 1) % rearCameras.length;
+    setCameraIndex(nextIdx);
+    addToast(`Switching to Rear Lens ${nextIdx + 1}/${rearCameras.length}`, 'info');
   };
 
   const handleTapRefocus = async () => {
@@ -338,6 +451,41 @@ export const ScanTab: React.FC = () => {
       addToast('Refocusing camera...', 'info');
     } catch {
       // Ignore if device handles autofocus automatically
+    }
+  };
+
+  // Native camera photo scan fallback (uses phone's native macro/autofocus for tiny barcodes)
+  const handlePhotoScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const nativeDetector = createNativeBarcodeDetector();
+      if (nativeDetector && typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(file);
+        const results = await nativeDetector.detect(bitmap);
+        bitmap.close();
+        const found = results.find((r) => r.rawValue && r.rawValue.trim().length > 0);
+        if (found?.rawValue) {
+          handleDetectedBarcode(found.rawValue, true);
+          return;
+        }
+      }
+
+      const scanner = scannerRef.current;
+      if (scanner) {
+        const decoded = await scanner.scanFile(file, false);
+        if (decoded) {
+          handleDetectedBarcode(decoded, true);
+          return;
+        }
+      }
+      addToast('No barcode detected in photo. Try closer lighting.', 'warning');
+    } catch {
+      addToast('Could not read barcode from photo. Try again.', 'warning');
+    } finally {
+      if (photoInputRef.current) {
+        photoInputRef.current.value = '';
+      }
     }
   };
 
@@ -456,14 +604,14 @@ export const ScanTab: React.FC = () => {
         onClick={() => {
           if (cameraActive && !cameraError) void handleTapRefocus();
         }}
-        className="relative bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 shadow-md min-h-[270px] flex items-center justify-center"
+        className="relative bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 shadow-md h-[265px] flex items-center justify-center"
       >
-        <div id="kirana-qr-reader" className="w-full min-h-[270px]" />
+        <div id="kirana-qr-reader" className="w-full h-full" />
 
         {cameraActive && !cameraError && (
           <>
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="w-[84%] h-36 rounded-2xl border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)] relative">
+              <div className="w-[86%] h-32 rounded-2xl border-2 border-emerald-400/90 relative">
                 <span className="absolute left-3 right-3 top-1/2 h-0.5 bg-emerald-400/80 animate-pulse" />
               </div>
             </div>
@@ -471,10 +619,25 @@ export const ScanTab: React.FC = () => {
             <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-1.5">
               <span className="px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[11px] font-semibold flex items-center gap-1.5 border border-white/15">
                 <Camera className="w-3.5 h-3.5 text-emerald-400" />
-                {mode === 'billing' ? 'HD Scan • Tap to Focus' : 'Stock Scan'}
+                {mode === 'billing' ? 'Full-HD Scan' : 'Stock Scan'}
               </span>
 
               <div className="flex items-center gap-1.5">
+                {rearCameras.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSwitchLens();
+                    }}
+                    className="min-h-[36px] px-2.5 rounded-full bg-slate-900/80 text-white text-xs font-bold flex items-center gap-1 border border-white/20"
+                    title="Switch Rear Camera Lens"
+                  >
+                    <SwitchCamera className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Lens {cameraIndex + 1}</span>
+                  </button>
+                )}
+
                 {zoomSupported && (
                   <button
                     type="button"
@@ -524,7 +687,7 @@ export const ScanTab: React.FC = () => {
 
             <div className="pointer-events-none absolute bottom-2 left-0 right-0 text-center">
               <span className="px-2.5 py-0.5 rounded-full bg-slate-900/75 text-[11px] text-slate-200">
-                Hold 15–20 cm away • Use 2x Zoom for small barcodes
+                Tap Lens / 2x if blurry • Or use Photo Scan below
               </span>
             </div>
           </>
@@ -551,7 +714,7 @@ export const ScanTab: React.FC = () => {
         )}
       </div>
 
-      {/* Manual Barcode Entry */}
+      {/* Manual Barcode Entry + Native Photo Scan */}
       <form onSubmit={handleManualSubmit} className="flex gap-2">
         <div className="relative flex-1">
           <Keyboard className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -565,11 +728,28 @@ export const ScanTab: React.FC = () => {
           />
         </div>
         <button
+          type="button"
+          onClick={() => photoInputRef.current?.click()}
+          className="min-h-[48px] px-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 font-bold text-xs flex items-center gap-1.5 shrink-0"
+          title="Scan with Native Camera Photo"
+        >
+          <ImagePlus className="w-4 h-4" />
+          <span>Photo</span>
+        </button>
+        <button
           type="submit"
-          className="min-h-[48px] px-5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm shrink-0"
+          className="min-h-[48px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm shrink-0"
         >
           {t.scan.addBtn}
         </button>
+        <input
+          ref={photoInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={(e) => void handlePhotoScan(e)}
+          className="hidden"
+        />
       </form>
 
       {/* Quick Tap Barcoded Items */}
